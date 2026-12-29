@@ -46,6 +46,8 @@ You can also visit https://widgets.artur.zone/ for automated conversion.
 ## R
 - [**Random Dog**](widgets/random-dog/widget.md) — Display random images of dogs.
   - Author: panonim
+- [**Reddit**](widgets/reddit/widget.md) — Posts from a subreddit through a self-hosted rred instance, a replacement for the built-in Reddit widget.
+  - Author: Panonim
 
 ## T
 - [**Todoist**](widgets/todoist/widget.md) — A single consolidated custom-api widget for Dynacat that displays your Todoist productivity data at a glance.

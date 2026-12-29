@@ -5,5 +5,12 @@
     "author": "panonim",
     "slug": "random-dog",
     "template": "https://raw.githubusercontent.com/Panonim/dynawidgets/refs/heads/main/widgets/random-dog/template.txt"
+  },
+  {
+    "title": "Reddit",
+    "description": "Posts from a subreddit through a self-hosted rred instance, a replacement for the built-in Reddit widget.",
+    "author": "Panonim",
+    "slug": "reddit",
+    "template": "https://raw.githubusercontent.com/Panonim/dynawidgets/refs/heads/main/widgets/reddit/template.txt"
   }
 ]
