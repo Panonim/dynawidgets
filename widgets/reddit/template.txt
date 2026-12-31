@@ -1,0 +1,243 @@
+{{- $subreddit := .Options.StringOr "subreddit" "" -}}
+{{- $style := .Options.StringOr "style" "vertical-list" -}}
+{{- $showThumbnails := .Options.BoolOr "show-thumbnails" false -}}
+{{- $showFlairs := .Options.BoolOr "show-flairs" false -}}
+{{- $commentsTemplate := .Options.StringOr "comments-url-template" "https://www.reddit.com/{POST-PATH}" -}}
+{{- $search := .Options.StringOr "search" "" -}}
+
+{{- $limit := .Options.IntOr "limit" 15 -}}
+{{- if le $limit 0 }}{{ $limit = 15 }}{{ end -}}
+
+{{- $collapseAfter := .Options.IntOr "collapse-after" 5 -}}
+{{- if or (eq $collapseAfter 0) (lt $collapseAfter -1) }}{{ $collapseAfter = 5 }}{{ end -}}
+
+{{- $sort := .Options.StringOr "sort-by" "hot" -}}
+{{- if not (or (eq $sort "hot") (eq $sort "new") (eq $sort "top") (eq $sort "rising")) }}{{ $sort = "hot" }}{{ end -}}
+
+{{- $period := .Options.StringOr "top-period" "day" -}}
+{{- if not (or (eq $period "hour") (eq $period "day") (eq $period "week") (eq $period "month") (eq $period "year") (eq $period "all")) }}{{ $period = "day" }}{{ end -}}
+
+{{/* An undefined subrequest is the only way to raise an error, which keeps the previous posts on screen. */}}
+{{- if not .Response.Request }}{{ .Subrequest "error: url is required" }}{{ end -}}
+
+{{- $base := .Response.Request.URL.String | replaceMatches `(/r/[^?]*|/healthz)?/?(\?.*)?$` "" -}}
+{{- $response := .Response -}}
+{{- $json := .JSON -}}
+
+{{- if $subreddit -}}
+  {{- $request := newRequest (concat $base "/r/" $subreddit "/" $sort ".json") -}}
+  {{- if $search -}}
+    {{/* rred has no rising sort for searches. */}}
+    {{- $searchSort := $sort }}{{ if eq $sort "rising" }}{{ $searchSort = "hot" }}{{ end -}}
+    {{- $request = newRequest (concat $base "/api/search.json") | withParameter "q" $search | withParameter "sub" $subreddit | withParameter "sort" $searchSort -}}
+  {{- end -}}
+  {{- if eq $sort "top" }}{{ $request = $request | withParameter "t" $period }}{{ end -}}
+  {{- if gt $limit 25 }}{{ $request = $request | withParameter "limit" (printf "%d" $limit) }}{{ end -}}
+  {{- $auth := .Response.Request.Header.Get "Authorization" -}}
+  {{- if $auth }}{{ $request = $request | withHeader "Authorization" $auth }}{{ end -}}
+  {{- $result := getResponse $request -}}
+  {{- $response = $result.Response -}}
+  {{- $json = $result.JSON -}}
+{{- end -}}
+
+{{- if ne $response.StatusCode 200 -}}
+  {{- .Subrequest (printf "rred error: %s %s" $response.Status ($json.String "message")) -}}
+{{- end -}}
+
+{{- $isSearch := $json.Exists "items" -}}
+{{- $paths := list -}}
+{{- if $isSearch -}}
+  {{- range $i, $_ := $json.Array "items" }}{{ $paths = append $paths (printf "items.%d" $i) }}{{ end -}}
+{{- else -}}
+  {{- range $i, $child := $json.Array "data.children" -}}
+    {{- if not (or ($child.Bool "data.stickied") ($child.Bool "data.pinned")) }}{{ $paths = append $paths (printf "data.children.%d.data" $i) }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+{{- if not $paths }}{{ .Subrequest "error: no posts found" }}{{ end -}}
+{{- if gt (len $paths) $limit }}{{ $paths = slice $paths 0 $limit }}{{ end -}}
+
+{{- $commentsKey := "num_comments" }}{{ $timeKey := "created" }}{{ $flairKey := "link_flair_text" -}}
+{{- if $isSearch }}{{ $commentsKey = "comments" }}{{ $timeKey = "created_utc" }}{{ $flairKey = "flair" }}{{ end -}}
+
+{{- if eq (.Options.StringOr "extra-sort-by" "") "engagement" -}}
+  {{- $totalComments := 0 }}{{ $totalScore := 0 -}}
+  {{- range $paths -}}
+    {{- $post := $json.Get . -}}
+    {{- $totalComments = add $totalComments ($post.Int $commentsKey) -}}
+    {{- $totalScore = add $totalScore ($post.Int "score") -}}
+  {{- end -}}
+  {{- $averageComments := div (toFloat $totalComments) (len $paths) -}}
+  {{- $averageScore := div (toFloat $totalScore) (len $paths) -}}
+
+  {{/* Same formula as Dynacat's engagement sort, encoded as zero-padded keys because templates can only sort strings. */}}
+  {{- $keys := list -}}
+  {{- range $paths -}}
+    {{- $post := $json.Get . -}}
+    {{- $engagement := div (add (div ($post.Float $commentsKey) $averageComments) (div ($post.Float "score") $averageScore)) 2 -}}
+    {{- $hours := (now.Sub (parseTime "unix" (printf "%d" ($post.Int $timeKey)))).Hours -}}
+    {{- if ge $hours 7.0 -}}
+      {{- $depreciation := sub $hours 7 }}{{ if lt $depreciation 24.0 }}{{ $depreciation = 24.0 }}{{ end -}}
+      {{- $engagement = mul $engagement (sub 1.0 (mul (div $depreciation 24) 0.9)) -}}
+    {{- end -}}
+    {{- $keys = append $keys (printf "%020.6f %s" (sub 1000000000.0 $engagement) .) -}}
+  {{- end -}}
+  {{- $paths = list -}}
+  {{- range sortAlpha $keys }}{{ $paths = append $paths (findSubmatch ` (.+)$` .) }}{{ end -}}
+{{- end -}}
+
+{{- $isHorizontal := eq $style "horizontal-cards" -}}
+{{- $isCards := or $isHorizontal (eq $style "vertical-cards") -}}
+
+<style>
+  .widget-content:has(> .frameless-reddit) {
+    padding: 0;
+    background: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .card-thumbnail-reddit {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 0% 20%;
+    opacity: 0.15;
+    filter: blur(1px);
+  }
+  .card-thumbnail-container-reddit {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    border-radius: var(--border-radius);
+  }
+  .card-thumbnail-container-reddit::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(0deg, var(--color-widget-background) 10%, transparent);
+  }
+  .list-thumbnail-reddit {
+    flex-shrink: 0;
+    width: 6rem;
+    height: 4.1rem;
+    border-radius: var(--border-radius);
+    object-fit: cover;
+    border: 1px solid var(--color-separator);
+    margin-top: 0.1rem;
+  }
+  .flairs-reddit {
+    transform: translateY(-0.15rem);
+  }
+  @container widget (max-width: 550px) {
+    .autohide-reddit {
+      display: none;
+    }
+  }
+</style>
+
+{{ if $isHorizontal -}}
+<div class="carousel-container frameless-reddit"><div class="cards-horizontal carousel-items-container">
+{{- else if $isCards -}}
+<div class="cards-vertical frameless-reddit">
+{{- else -}}
+<ul class="list list-gap-14 collapsible-container" data-collapse-after="{{ $collapseAfter }}">
+{{- end }}
+
+{{- range $paths }}
+  {{- $post := $json.Get . -}}
+  {{- $title := $post.String "title" | replaceAll "&lt;" "<" | replaceAll "&gt;" ">" | replaceAll "&amp;" "&" -}}
+  {{- $flair := $post.String $flairKey | replaceAll "&lt;" "<" | replaceAll "&gt;" ">" | replaceAll "&amp;" "&" -}}
+  {{- $postSubreddit := $post.String "subreddit" -}}
+  {{- $score := $post.Int "score" -}}
+  {{- $time := parseTime "unix" (printf "%d" ($post.Int $timeKey)) -}}
+
+  {{- $postPath := $post.String "permalink" | replaceMatches `^(https?://[^/]+)?/+` "" -}}
+  {{- $discussionURL := $commentsTemplate | replaceAll "{SUBREDDIT}" $postSubreddit | replaceAll "{POST-ID}" ($post.String "id" | trimPrefix "t3_") | replaceAll "{POST-PATH}" $postPath -}}
+
+  {{- $url := $post.String "url" | replaceAll "&amp;" "&" -}}
+  {{- $domain := $post.String "domain" -}}
+  {{/* rred marks text posts with embedded media as links, only their domain tells. */}}
+  {{- $isSelf := or ($post.Bool "is_self") (ne (findMatch `^self\.` $domain) "") -}}
+  {{- $isCrosspost := $post.Exists "crosspost_parent" -}}
+  {{- $thumbnail := $post.String "thumbnail" | replaceAll "&amp;" "&" -}}
+  {{- if $isSearch -}}
+    {{- $isSelf = or (eq ($post.String "type") "text") (eq $url "") (eq $url ($post.String "permalink")) -}}
+    {{- $isCrosspost = eq ($post.String "type") "crosspost" -}}
+    {{- $thumbnail = $post.String `media.#(kind=="thumbnail").url` -}}
+    {{- if not $thumbnail }}{{ $thumbnail = $post.String `media.#(kind=="image").url` }}{{ end -}}
+  {{- end -}}
+
+  {{/* Cached images are loaded from the configured address, so they work whatever RRED_PUBLIC_BASE_URL is. */}}
+  {{- $thumbnail = $thumbnail | findMatch `^https?://.+` | replaceMatches `^https?://.+/media/([0-9a-f]{64})` (concat $base "/media/${1}") -}}
+
+  {{- $targetURL := "" -}}
+  {{- if not $isSelf -}}
+    {{- $targetURL = $url -}}
+    {{- if not $domain }}{{ $domain = findSubmatch `^https?://(?:www\.)?([^/:?#]+)` $url }}{{ end -}}
+    {{- $parentSubreddit := findSubmatch `/r/([^/]+)/comments/` $url -}}
+    {{- if and $isCrosspost $parentSubreddit -}}
+      {{- $domain = concat "r/" $parentSubreddit -}}
+      {{- $targetURL = $commentsTemplate | replaceAll "{SUBREDDIT}" $parentSubreddit | replaceAll "{POST-ID}" (findSubmatch `/comments/([^/?#]+)` $url) | replaceAll "{POST-PATH}" ($url | replaceMatches `^(https?://[^/]+)?/+` "") -}}
+    {{- end -}}
+  {{- end -}}
+
+  {{ if $isCards }}
+  <div class="{{ if $isHorizontal }}card {{ end }}widget-content-frame relative">
+    {{- if $thumbnail }}
+    <div class="card-thumbnail-container-reddit">
+      <img class="card-thumbnail-reddit" loading="lazy" src="{{ $thumbnail }}" alt="">
+    </div>
+    {{- end }}
+    <div class="padding-widget relative{{ if $isHorizontal }} flex flex-column grow{{ end }}">
+      {{- if $targetURL }}
+      <a class="color-highlight size-h5 text-truncate visited-indicator{{ if not $isHorizontal }} block{{ end }}" href="{{ $targetURL }}" target="_blank" rel="noreferrer">{{ $domain }}</a>
+      {{- else }}
+      <div class="color-highlight size-h5 text-truncate">/r/{{ $postSubreddit }}</div>
+      {{- end }}
+      <a href="{{ $discussionURL | safeURL }}" class="text-truncate-3-lines color-primary-if-not-visited margin-top-7{{ if $isHorizontal }} margin-bottom-auto{{ end }}" target="_blank" rel="noreferrer">{{ $title }}</a>
+      <ul class="list-horizontal-text margin-top-7">
+        <li {{ dynamicRelativeTimeAttrs $time }}></li>
+        <li>{{ $score | formatApproxNumber }} points</li>
+      </ul>
+    </div>
+  </div>
+  {{- else }}
+  <li>
+    <div class="flex gap-10 row-reverse-on-mobile thumbnail-parent">
+      {{- if $showThumbnails }}
+      {{- if $thumbnail }}
+      <img class="list-thumbnail-reddit thumbnail" src="{{ $thumbnail }}" alt="" loading="lazy">
+      {{- else if $targetURL }}
+      <svg class="list-thumbnail-reddit hide-on-mobile" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="-9 -8 40 40" stroke-width="1.5" stroke="var(--color-text-subdue)">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244" />
+      </svg>
+      {{- else }}
+      <svg class="list-thumbnail-reddit hide-on-mobile" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="-9 -8 40 40" stroke-width="1.5" stroke="var(--color-text-subdue)">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M7.5 8.25h9m-9 3H12m-9.75 1.51c0 1.6 1.123 2.994 2.707 3.227 1.129.166 2.27.293 3.423.379.35.026.67.21.865.501L12 21l2.755-4.133a1.14 1.14 0 0 1 .865-.501 48.172 48.172 0 0 0 3.423-.379c1.584-.233 2.707-1.626 2.707-3.228V6.741c0-1.602-1.123-2.995-2.707-3.228A48.394 48.394 0 0 0 12 3c-2.392 0-4.744.175-7.043.513C3.373 3.746 2.25 5.14 2.25 6.741v6.018Z" />
+      </svg>
+      {{- end }}
+      {{- end }}
+      <div class="grow min-width-0">
+        <a href="{{ $discussionURL | safeURL }}" class="size-title-dynamic color-primary-if-not-visited" target="_blank" rel="noreferrer">{{ $title }}</a>
+        {{- if and $showFlairs $flair }}
+        <div class="inline-block flairs-reddit">
+          <ul class="attachments">
+            <li>{{ $flair }}</li>
+          </ul>
+        </div>
+        {{- end }}
+        <ul class="list-horizontal-text flex-nowrap text-compact">
+          <li {{ dynamicRelativeTimeAttrs $time }}></li>
+          <li class="shrink-0">{{ $score | formatApproxNumber }} points</li>
+          <li class="shrink-0{{ if $targetURL }} autohide-reddit{{ end }}">{{ $post.Int $commentsKey | formatApproxNumber }} comments</li>
+          {{- if $targetURL }}
+          <li class="min-width-0"><a class="visited-indicator text-truncate block" href="{{ $targetURL }}" target="_blank" rel="noreferrer">{{ $domain }}</a></li>
+          {{- end }}
+        </ul>
+      </div>
+    </div>
+  </li>
+  {{- end }}
+{{- end }}
+
+{{ if $isHorizontal }}</div></div>{{ else if $isCards }}</div>{{ else }}</ul>{{ end }}
